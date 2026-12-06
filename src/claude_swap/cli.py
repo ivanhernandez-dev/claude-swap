@@ -875,6 +875,9 @@ Defaults live in settings.json in the backup root; flags override them.
             settings,
             jsonl_emit if args.json else human_emit,
             dry_run=args.dry_run,
+            settings_loader=lambda: merged_with_cli(
+                load_settings(switcher.backup_dir), args
+            ),
         )
 
         if args.once:

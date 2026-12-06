@@ -24,6 +24,7 @@ from claude_swap.autoswitch import (
     NoSwitchEvent,
     PollEvent,
     QuarantineEvent,
+    SettingsReloadedEvent,
     SwitchEvent,
     TickOutcome,
     UnquarantineEvent,
@@ -35,7 +36,7 @@ from claude_swap.autoswitch import (
 from claude_swap.json_output import USAGE_FOREIGN_CREDENTIAL, USAGE_TOKEN_EXPIRED
 from claude_swap.usage_store import FetchRecord, UsageEntry
 from claude_swap.models import Platform
-from claude_swap.settings import AutoSwitchSettings
+from claude_swap.settings import AutoSwitchSettings, load_settings, set_setting
 from claude_swap.switcher import ClaudeAccountSwitcher
 
 
@@ -7338,3 +7339,68 @@ class TestFreshenRoutesThroughGate:
         assert gate_calls["args"][0] == "2"
         assert "called" not in direct, "freshen must not POST outside the gate"
 
+
+
+class TestSettingsReload:
+    def _harness(self, temp_home: Path, loader_calls: list) -> EngineHarness:
+        h = EngineHarness(temp_home, strategy="best")
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.seed(3, "c@example.com")
+        h.make_live("a@example.com", 1)
+        backup_dir = h.switcher.backup_dir
+        h.engine = h._make_engine(
+            settings_loader=lambda: (
+                loader_calls.append(1) or load_settings(backup_dir)
+            )
+        )
+        return h
+
+    def _usage(self) -> dict:
+        return {
+            "1": _usage7(20, 20, _R_LATER),
+            "2": _usage7(10, 10, _R_SOON),
+            "3": _usage7(10, 10, _R_LATEST),
+        }
+
+    def test_a_strategy_change_in_the_settings_file_applies_on_the_next_tick(
+        self, temp_home
+    ):
+        h = self._harness(temp_home, [])
+        assert h.tick_with_usage(self._usage()) is TickOutcome.NO_ACTION
+        set_setting(h.switcher.backup_dir, "autoswitch.strategy", "consume-first")
+
+        outcome = h.tick_with_usage(self._usage())
+
+        assert h.engine.settings.strategy == "consume-first"
+        reloaded = [e for e in h.events if isinstance(e, SettingsReloadedEvent)]
+        assert [e.human() for e in reloaded] == [
+            "settings reloaded: strategy best -> consume-first"
+        ]
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 2
+
+    def test_the_settings_file_is_read_only_when_it_changes(self, temp_home):
+        calls: list = []
+        h = self._harness(temp_home, calls)
+        h.tick_with_usage(self._usage())
+        h.tick_with_usage(self._usage())
+        assert calls == []
+
+        set_setting(h.switcher.backup_dir, "autoswitch.cooldownSeconds", "120")
+        h.tick_with_usage(self._usage())
+        h.tick_with_usage(self._usage())
+
+        assert calls == [1]
+        assert h.engine.settings.cooldown_seconds == 120
+
+    def test_without_a_loader_the_engine_keeps_its_settings(self, temp_home):
+        h = EngineHarness(temp_home, strategy="best")
+        h.seed(1, "a@example.com")
+        h.make_live("a@example.com", 1)
+        set_setting(h.switcher.backup_dir, "autoswitch.strategy", "consume-first")
+
+        h.tick_with_usage({"1": _usage7(20, 20, _R_LATER)})
+
+        assert h.engine.settings.strategy == "best"
+        assert not any(isinstance(e, SettingsReloadedEvent) for e in h.events)

@@ -54,7 +54,7 @@ import random
 import threading
 import time
 from collections.abc import Callable, Iterable, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import ClassVar
@@ -73,6 +73,7 @@ from claude_swap.settings import (
     account_thresholds,
     atomic_write_json,
     parse_model_names,
+    settings_path,
 )
 from claude_swap.switcher import ClaudeAccountSwitcher
 from claude_swap.usage_store import due_candidate, plan_oversleeps_interval
@@ -597,6 +598,26 @@ class ConfigWarningEvent(AutoSwitchEvent):
         return f"warning: {self.message}"
 
 
+@dataclass(frozen=True)
+class SettingsReloadedEvent(AutoSwitchEvent):
+    """The settings file changed and the running engine picked it up."""
+
+    kind: ClassVar[str] = "settings-reloaded"
+    changes: tuple[tuple[str, object, object], ...]
+
+    def _fields(self) -> dict:
+        return {
+            "changes": [
+                {"setting": name, "from": old, "to": new}
+                for name, old, new in self.changes
+            ]
+        }
+
+    def human(self) -> str:
+        listed = ", ".join(f"{name} {old} -> {new}" for name, old, new in self.changes)
+        return f"settings reloaded: {listed}"
+
+
 # ---------------------------------------------------------------------------
 # Engine
 # ---------------------------------------------------------------------------
@@ -883,9 +904,16 @@ class AutoSwitchEngine:
         dry_run: bool = False,
         state_path: Path | None = None,
         clock: Callable[[], float] = time.time,
+        settings_loader: Callable[[], AutoSwitchSettings] | None = None,
     ):
         self.switcher = switcher
         self.settings = settings
+        # Rebuilds settings when the settings file changes, so a long-running
+        # engine follows `cswap config set` without a restart. The caller
+        # owns the loader because it alone knows its CLI overrides.
+        self._settings_loader = settings_loader
+        self._settings_file = settings_path(switcher.backup_dir)
+        self._settings_mtime = self._read_settings_mtime()
         # Model(s) whose per-model weekly limit also binds the switch decision
         # (empty = account-wide 5h/7d only). ``settings.model`` is a comma-
         # separated list ("Fable", "Opus,Sonnet", "all"); parse once here and
@@ -935,6 +963,41 @@ class AutoSwitchEngine:
             self.switcher.set_poll_policy_inputs(session, self._models)
         else:
             self.switcher.set_poll_policy_inputs(session, self._models, weekly)
+
+    def _read_settings_mtime(self) -> int | None:
+        if self._settings_loader is None:
+            return None
+        try:
+            return self._settings_file.stat().st_mtime_ns
+        except OSError:
+            return None
+
+    def _reload_settings_if_changed(self) -> None:
+        """Apply the settings file when it changed since the last look.
+
+        The mtime is recorded only after the loader succeeds, so a failed
+        read is retried on the next tick instead of being skipped for good.
+        """
+        if self._settings_loader is None:
+            return
+        mtime = self._read_settings_mtime()
+        if mtime == self._settings_mtime:
+            return
+        loaded = self._settings_loader()
+        self._settings_mtime = mtime
+        changes = tuple(
+            (f.name, getattr(self.settings, f.name), getattr(loaded, f.name))
+            for f in fields(loaded)
+            if getattr(self.settings, f.name) != getattr(loaded, f.name)
+        )
+        if not changes:
+            return
+        if loaded.model != self.settings.model:
+            self._models = parse_model_names(loaded.model)
+            self._model_check_done = not self._models
+        self.settings = loaded
+        self._pin_poll_inputs()
+        self._emit(SettingsReloadedEvent(changes=changes))
 
     # -- state file ---------------------------------------------------------
 
@@ -1368,6 +1431,7 @@ class AutoSwitchEngine:
         self._sleep_until_ts = None
         self._blocked_wait_long = False
         self._idle_hold_slow = False
+        self._reload_settings_if_changed()
         settings = self.settings
         state = self._read_state()
         if not self.dry_run:

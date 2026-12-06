@@ -1059,11 +1059,12 @@ class TestAutoCommand:
         tick_outcome = None  # set per test (TickOutcome)
 
         def __init__(self, switcher, settings, on_event, *, dry_run=False,
-                     state_path=None, clock=None):
+                     state_path=None, clock=None, settings_loader=None):
             self.switcher = switcher
             self.settings = settings
             self.on_event = on_event
             self.dry_run = dry_run
+            self.settings_loader = settings_loader
             type(self).instances.append(self)
 
         def tick(self):
@@ -1125,6 +1126,21 @@ class TestAutoCommand:
         engine = self.FakeEngine.instances[-1]
         assert engine.settings.threshold == 60.0     # CLI wins
         assert engine.settings.cooldown_seconds == 42.0  # settings.json kept
+
+    def test_reloaded_settings_keep_the_cli_flags(self, temp_home):
+        from claude_swap.paths import get_backup_root
+
+        backup = get_backup_root()
+        backup.mkdir(parents=True, exist_ok=True)
+        self._run(["--once", "--threshold", "60"], temp_home)
+        engine = self.FakeEngine.instances[-1]
+        (backup / "settings.json").write_text(json.dumps({
+            "schemaVersion": 1,
+            "autoswitch": {"threshold": 80.0, "strategy": "consume-first"},
+        }))
+        reloaded = engine.settings_loader()
+        assert reloaded.threshold == 60.0
+        assert reloaded.strategy == "consume-first"
 
     def test_dry_run_forwarded(self, temp_home):
         self._run(["--once", "--dry-run"], temp_home)
