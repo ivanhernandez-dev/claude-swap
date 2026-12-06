@@ -171,7 +171,7 @@ HORIZON_HEADROOM_RATIO = 2.0
 # whichever account we happen to hold.
 SPENT_HEADROOM_PCT = 3.0
 
-CONSUME_FIRST_TIE_S = 60.0
+CONSUME_FIRST_TIE_S = 61 * 60.0
 
 
 def _recovery_is_useful(
