@@ -2862,6 +2862,54 @@ class TestConsumeFirstStrategy:
         assert outcome is TickOutcome.SWITCHED
         assert h.active_number() == 2
 
+    @pytest.mark.parametrize(
+        ("reset2", "expected"),
+        [
+            ("2024-01-05T00:00:30Z", 2),
+            ("2024-01-05T00:01:00Z", 2),
+            ("2024-01-05T00:01:01Z", 3),
+        ],
+    )
+    def test_resets_a_minute_apart_or_less_go_by_rotation_order(
+        self, temp_home, reset2, expected
+    ):
+        h = self._harness(temp_home)
+        outcome = h.tick_with_usage({
+            "1": _usage7(20, 20, _R_LATER),
+            "2": _usage7(40, 40, reset2),
+            "3": _usage7(10, 10, _R_SOON),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == expected
+
+    def test_stays_when_a_later_slot_resets_under_a_minute_sooner(self, temp_home):
+        h = self._harness(temp_home)
+        outcome = h.tick_with_usage({
+            "1": _usage7(20, 20, "2024-01-05T00:00:30Z"),
+            "2": _usage7(10, 10, _R_SOON),
+            "3": _usage7(10, 10, _R_LATEST),
+        })
+        assert outcome is TickOutcome.NO_ACTION
+        assert h.active_number() == 1
+        reasons = [e.reason for e in h.events if isinstance(e, NoSwitchEvent)]
+        assert reasons == ["already-consuming-soonest"]
+
+    def test_moves_to_an_earlier_slot_resetting_under_a_minute_later(
+        self, temp_home
+    ):
+        h = EngineHarness(temp_home, strategy="consume-first")
+        h.seed(1, "a@example.com")
+        h.seed(2, "b@example.com")
+        h.seed(3, "c@example.com")
+        h.make_live("b@example.com", 2)
+        outcome = h.tick_with_usage({
+            "1": _usage7(10, 10, "2024-01-05T00:00:30Z"),
+            "2": _usage7(20, 20, _R_SOON),
+            "3": _usage7(10, 10, _R_LATEST),
+        })
+        assert outcome is TickOutcome.SWITCHED
+        assert h.active_number() == 1
+
     def test_a_consume_first_target_must_still_be_healthy(self, temp_home):
         """The threshold landing gate has no cover on the consume-first path.
 

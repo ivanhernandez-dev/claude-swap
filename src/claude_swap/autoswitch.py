@@ -53,7 +53,7 @@ import math
 import random
 import threading
 import time
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -170,6 +170,8 @@ HORIZON_HEADROOM_RATIO = 2.0
 # sit where quota returns first, however far out — rather than parking on
 # whichever account we happen to hold.
 SPENT_HEADROOM_PCT = 3.0
+
+CONSUME_FIRST_TIE_S = 60.0
 
 
 def _recovery_is_useful(
@@ -659,6 +661,22 @@ def _seven_day_reset_ts(usage: dict | str | None, now: float) -> float | None:
             if ts is not None and ts > now:
                 return ts
     return None
+
+
+def _close_reset_anchors(resets: Iterable[float]) -> dict[float, float]:
+    """Map each weekly reset to the earliest reset of its tie group.
+
+    consume-first treats resets ``CONSUME_FIRST_TIE_S`` apart or less as a
+    tie, broken by rotation order. Groups are anchored on their first reset
+    so a chain of close resets cannot stretch one group indefinitely.
+    """
+    anchors: dict[float, float] = {}
+    anchor: float | None = None
+    for ts in sorted(set(resets)):
+        if anchor is None or ts - anchor > CONSUME_FIRST_TIE_S:
+            anchor = ts
+        anchors[ts] = anchor
+    return anchors
 
 
 def _binding_recovery_ts(
@@ -2341,7 +2359,11 @@ class AutoSwitchEngine:
         # priority ranks by position in the user's rotation order; computed
         # once here rather than per-candidate so a disabled/dropped active
         # (absent from `order`) still gets a well-defined (worst) index.
-        priority_order = self.switcher.switchable_account_numbers() if priority else ()
+        priority_order = (
+            self.switcher.switchable_account_numbers()
+            if priority or consume_first
+            else ()
+        )
         current_priority_idx = _priority_order_index(priority_order, current)
         # When NOTHING is below the threshold — the active account and every
         # candidate all in the 90s — "land somewhere healthy" has no answer,
@@ -2481,12 +2503,19 @@ class AutoSwitchEngine:
                 elif consume_first:
                     # Purely proactive on reset ordering: below the threshold,
                     # only move to accounts whose weekly window resets sooner
-                    # than the active one (above the threshold we must move, so
-                    # any healthy account qualifies and the sort picks soonest).
+                    # than the active one, or within CONSUME_FIRST_TIE_S of it
+                    # from an earlier rotation slot (above the threshold we
+                    # must move, so any healthy account qualifies and the sort
+                    # picks soonest).
                     if trigger == "consume-first" and (
                         reset_ts is None
                         or active_reset_ts is None
-                        or reset_ts >= active_reset_ts
+                        or reset_ts > active_reset_ts + CONSUME_FIRST_TIE_S
+                        or (
+                            reset_ts >= active_reset_ts - CONSUME_FIRST_TIE_S
+                            and _priority_order_index(priority_order, num)
+                            >= current_priority_idx
+                        )
                     ):
                         continue
                 elif priority:
@@ -2531,9 +2560,10 @@ class AutoSwitchEngine:
                     (0, recovery_ts, -h) if by_recovery else (1, -h, recovery_ts)
                 )
             elif consume_first:
-                # Soonest weekly reset first (unknown resets sort last), most
-                # headroom breaks ties, then sequence order.
-                key = (reset_ts if reset_ts is not None else float("inf"), -h)
+                # Soonest weekly reset first (unknown resets sort last); resets
+                # within CONSUME_FIRST_TIE_S of each other are regrouped after
+                # the loop so sequence order breaks the tie.
+                key = (reset_ts if reset_ts is not None else float("inf"),)
             elif priority:
                 # Rotation order alone — lower index (earlier/higher-priority
                 # slot) wins. Strategy-scoped rather than trigger-scoped, so
@@ -2548,6 +2578,16 @@ class AutoSwitchEngine:
                 # first, so the next tick does not have to move again.
                 key = (1 if over else 0, *key)
             qualifying.append((key, num))
+        if consume_first and not (
+            all_above and trigger in ("proactive", "consume-first", "priority")
+        ):
+            anchors = _close_reset_anchors(
+                key[-1] for key, _ in qualifying if key[-1] != float("inf")
+            )
+            qualifying = [
+                ((*key[:-1], anchors.get(key[-1], key[-1])), num)
+                for key, num in qualifying
+            ]
         # Ascending by the strategy's key; list order (sequence order) breaks ties.
         qualifying = qualifying or fallback
         qualifying.sort(key=lambda t: t[0])
